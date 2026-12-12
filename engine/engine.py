@@ -100,15 +100,15 @@ class Engine:
 
     def _scope_audit(self, f):
         """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?"""
-        blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")),
-                         " ".join(f.get("hosts_contacted") or [])])
+        contacted = _contacted_hosts(f.get("hosts_contacted"))
+        blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")), " ".join(contacted)])
         # Capture the whole authority (up to / ? # or whitespace), not just the
         # leading label run — a URL can hide its real connect host behind userinfo
         # (`inscope@evil.com`), a backslash, or an IPv6 literal, and the old
         # `[A-Za-z0-9.\-]+` pattern truncated there and missed it (#277). in_scope_host
         # resolves each authority the same way the request would (fails closed on a
         # host it cannot parse), so an unparseable or off-scope authority is flagged.
-        hosts = set(re.findall(r'https?://([^\s/?#]+)', blob)) | set(f.get("hosts_contacted") or [])
+        hosts = set(re.findall(r'https?://([^\s/?#]+)', blob)) | set(contacted)
         return sorted({h for h in hosts if h and not self.scope.in_scope_host(h)})
 
     # ---------------- osint (deterministic scope expansion) ----------------
@@ -297,7 +297,8 @@ class Engine:
                                  f"{it.get('vuln_class')}@{it['url']}")
                     if d["carry"]:
                         self.eng.confirm(d["carry"], d["carry"]["verdict"])
-                    self.eng.mark_tested(it, coverage="finding" if d["carry"] else "clean")
+                    self.eng.mark_tested(it, coverage="finding" if d["carry"] else "clean",
+                                         note=f"{LEDGER_SKIP_NOTE} ({d['reason']})")
                     continue
             todo.append(it)
         self.eng.log(f"hunt: testing {len(todo)} item(s), {self.parallel} at a time")
@@ -479,18 +480,61 @@ class Engine:
         self.eng.log(f"report: wrote {len(c)} confirmed finding(s) -> {path}")
         if not self.mock and self.use_memory:
             try:
-                memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"], self.eng.state["confirmed"])
+                memory.record_run(self.scope.name, self._tech(), self._hunted_keys(), self.eng.state["confirmed"])
             except Exception as e:
                 self.eng.log(f"memory: rollup skipped ({e})")
         # Leak-proof generic metrics (opt-in, counters-only, no host/url). Separate
         # store from the ledger; aggregates this run BY CLASS for cross-target ranking.
         if not self.mock and self.use_metrics:
             try:
-                attack_metrics.update_from_run(attack_metrics._stack_sig(self._tech()),
-                                               self.eng.state["tested"], self.eng.state["confirmed"])
+                self._update_metrics()
             except Exception as e:
                 self.eng.log(f"metrics: update skipped ({e})")
         return path
+
+    def _update_metrics(self):
+        """Feed the metrics store only what earlier runs of this engagement have not.
+
+        state["tested"] and state["confirmed"] are cumulative across resumed runs,
+        but the store adds whatever it is given. Remember which tested keys and
+        which confirmed findings were already counted, so a resumed run (or a
+        report-only rerun) never adds them a second time.
+
+        Only real attempts count, as for the ledger's negatives: an item refused
+        as out of scope or skipped via the ledger sent no request, and a finding
+        carried forward from the ledger was won (and counted) by an earlier
+        engagement. Counting them would write attempts nobody made, and a
+        dead-class skip would feed its own evidence back as a failure."""
+        st = self.eng.state
+        done = st.setdefault("metrics_counted", {"tested": [], "confirmed": []})
+        seen_t, seen_c = set(done["tested"]), set(done["confirmed"])
+        new_t = [k for k in self._hunted_keys() if k not in seen_t]
+        new_c = [f for f in st["confirmed"] if self.eng._key(f) not in seen_c
+                 and not (isinstance(f.get("verdict"), dict) and f["verdict"].get("from_memory"))]
+        if not new_t and not new_c:
+            return
+        if attack_metrics.update_from_run(attack_metrics._stack_sig(self._tech()), new_t, new_c):
+            done["tested"] += new_t
+            done["confirmed"] += [self.eng._key(f) for f in new_c if self.eng._key(f) not in seen_c]
+            self.eng.save()
+
+    def _hunted_keys(self):
+        """Tested keys a hunt agent actually ran on.
+
+        state["tested"] also holds items the hunt loop closed without sending a
+        request: refused as out of scope, or skipped via the ledger. Those are
+        not evidence that the class failed on this stack, so they must not feed
+        the ledger's negatives. Keys with no coverage record (state written
+        before the ledger existed) are kept, as before."""
+        by_item = self.eng.state.get("coverage_by_item", {})
+        keys = []
+        for k in self.eng.state["tested"]:
+            rec = by_item.get(k)
+            if rec is not None and (rec.get("verdict") not in ("clean", "finding")
+                                    or str(rec.get("note", "")).startswith(LEDGER_SKIP_NOTE)):
+                continue
+            keys.append(k)
+        return keys
 
     def run(self, phases):
         for ph in ALL_PHASES:
@@ -498,6 +542,36 @@ class Engine:
                 getattr(self, ph)()
         self.eng.set_phase("done")
         self.eng.log(f"engine done | {self.eng.summary()}")
+
+
+# coverage note on items the hunt loop closed from the ledger without testing
+LEDGER_SKIP_NOTE = "skipped via ledger"
+
+
+def _contacted_hosts(value):
+    """The agent's `hosts_contacted`, as a list of host strings.
+
+    The prompt asks for a JSON list of strings, but the value is model output.
+    A bare string ("evil.com" or "a.com, b.com") must be read as host names,
+    not iterated into single characters that hide the real host from the
+    audit. A null or empty entry is dropped. Any other entry (a number, an
+    object) is kept as its text, so it still reaches the scope check and is
+    flagged rather than silently ignored or crashing the hunt loop."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    elif not isinstance(value, (list, tuple, set)):
+        value = [value]
+    hosts = []
+    for entry in value:
+        if entry is None:
+            continue
+        if isinstance(entry, str):
+            hosts += [h for h in re.split(r"[\s,]+", entry) if h]
+        else:
+            hosts.append(json.dumps(entry, sort_keys=True, default=str))
+    return hosts
 
 
 # ---- mock fixtures for --mock flow validation (no agents) ----
